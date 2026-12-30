@@ -7,6 +7,8 @@ const { extractText } = require("./textExtractor");
 const aiService = require("./aiService");
 const { readLocalUpload } = require("./localStoragePaths");
 const openRouterClient = require("./openRouterClient");
+const { buildNextScreeningHistory } = require("./screeningHistory");
+const { resolveEvaluationRubric } = require("./rubricResolver");
 
 const DEFAULT_LEASE_DURATION_MS = 10 * 60 * 1000;
 const DEFAULT_SCAN_INTERVAL_MS = 30 * 1000;
@@ -179,9 +181,11 @@ class ScreeningQueue {
   }
 
   /**
-   * Resolves the real round and rubric version for an idempotency key. Values
-   * supplied by callers are trusted; otherwise they are read from the
-   * submission and its event so the key never silently falls back to defaults.
+   * Resolves the real round and effective rubric version for an idempotency key.
+   * Uses the same round > event > default precedence as aiService via
+   * resolveEvaluationRubric(). Database lookup errors propagate instead of
+   * silently falling back to defaults. Returns null when the submission does
+   * not exist and no explicit rubricVersion override was supplied.
    */
   async resolveIdempotencyContext(submissionId, options = {}) {
     let roundId =
@@ -196,20 +200,19 @@ class ScreeningQueue {
       String(options.rubricVersion).trim() !== ""
         ? String(options.rubricVersion).trim()
         : null;
-    let criteria = Array.isArray(options.evaluationCriteria)
+    const explicitCriteria = Array.isArray(options.evaluationCriteria)
       ? options.evaluationCriteria
       : null;
+    const explicitEvent = options.event || null;
+    const explicitRound = options.round || null;
     let submission = null;
 
-    if (rubricVersion === null && criteria !== null) {
-      rubricVersion = computeRubricVersion(criteria);
-    }
-
     if (roundId === null || rubricVersion === null) {
-      try {
-        submission = await Submission.findById(submissionId).select("round event");
-      } catch (err) {
-        submission = null;
+      // Do not swallow DB errors: a failed lookup must fail enqueue rather
+      // than produce an incorrect fallback idempotency key.
+      submission = await Submission.findById(submissionId).select("round event");
+      if (!submission) {
+        return null;
       }
     }
 
@@ -219,26 +222,24 @@ class ScreeningQueue {
     }
 
     if (rubricVersion === null) {
-      if (criteria === null) {
-        const eventRef = submission?.event;
-        if (
-          eventRef &&
-          typeof eventRef === "object" &&
-          Array.isArray(eventRef.evaluationCriteria)
-        ) {
-          criteria = eventRef.evaluationCriteria;
-        } else if (eventRef) {
-          try {
-            const event = await Event.findById(eventRef).select("evaluationCriteria");
-            criteria = event?.evaluationCriteria || [];
-          } catch (err) {
-            criteria = [];
-          }
-        } else {
-          criteria = [];
-        }
-      }
-      rubricVersion = computeRubricVersion(criteria);
+      const eventRef = explicitEvent || submission?.event || null;
+      const eventId =
+        eventRef && typeof eventRef === "object"
+          ? eventRef._id || eventRef
+          : eventRef;
+      const effectiveEvent =
+        explicitCriteria !== null && eventId
+          ? { _id: eventId, evaluationCriteria: explicitCriteria }
+          : eventRef;
+      const effectiveRound = explicitRound || roundId || null;
+
+      // Uses the same resolver as aiService so round-specific rubric changes
+      // produce a new version and allow legitimate re-screens.
+      const resolvedRubric = await resolveEvaluationRubric({
+        event: effectiveEvent,
+        round: effectiveRound,
+      });
+      rubricVersion = resolvedRubric.version;
     }
 
     return {
@@ -260,6 +261,13 @@ class ScreeningQueue {
 
     try {
       const context = await this.resolveIdempotencyContext(submissionId, options);
+      if (!context) {
+        return {
+          enqueued: false,
+          deduplicated: false,
+          reason: "not_found",
+        };
+      }
       rubricVersion = context.rubricVersion;
       idempotencyKey = buildScreeningIdempotencyKey(
         submissionId,
@@ -303,14 +311,9 @@ class ScreeningQueue {
       );
 
       if (!updated) {
-        let existing = null;
-        try {
-          existing = await Submission.findById(submissionId).select(
-            "status screeningStatus screeningIdempotencyKey"
-          );
-        } catch (err) {
-          existing = null;
-        }
+        const existing = await Submission.findById(submissionId).select(
+          "status screeningStatus screeningIdempotencyKey"
+        );
 
         const isDuplicate =
           !force &&
@@ -594,13 +597,22 @@ class ScreeningQueue {
         throw new Error("Screening lease was lost before results could be saved.");
       }
 
+      const nextScreeningHistory = buildNextScreeningHistory(submission);
+      const nextAiAnalysis = {
+        ...(evaluation.aiAnalysis || {}),
+        ...(evaluation.rubricSnapshot && !evaluation.aiAnalysis?.rubricSnapshot
+          ? { rubricSnapshot: evaluation.rubricSnapshot }
+          : {}),
+        screeningHistory: nextScreeningHistory,
+      };
+
       const resultUpdate = {
         $set: {
           extractedText: text,
           aiScore: evaluation.score,
           aiFeedback: evaluation.feedback,
           aiDomains: evaluation.domains,
-          aiAnalysis: evaluation.aiAnalysis,
+          aiAnalysis: nextAiAnalysis,
           aiProcessedAt: new Date(),
           status: "screened",
           screeningStatus: "completed",

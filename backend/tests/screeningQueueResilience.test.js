@@ -5,9 +5,14 @@ const assert = require("node:assert/strict");
 const axios = require("axios");
 const Submission = require("../models/Submission");
 const Event = require("../models/Event");
+const Round = require("../models/Round");
 const Track = require("../models/Track");
 const aiService = require("../utils/aiService");
 const openRouterClient = require("../utils/openRouterClient");
+const {
+  RUBRIC_SOURCES,
+  computeRubricVersion: computeEffectiveRubricVersion,
+} = require("../utils/rubricResolver");
 const {
   ScreeningQueue,
   buildScreeningIdempotencyKey,
@@ -22,6 +27,7 @@ const originals = {
   updateOne: Submission.updateOne,
   findById: Submission.findById,
   eventFindById: Event.findById,
+  roundFindOne: Round.findOne,
   trackFindById: Track.findById,
   axiosGet: axios.get,
   evaluateSubmission: aiService.evaluateSubmission,
@@ -54,6 +60,7 @@ const validEvaluation = {
 
 let records = [];
 let events = new Map();
+let rounds = new Map();
 let findByIdCalls = 0;
 let lastUpdateManyOptions = null;
 
@@ -237,6 +244,7 @@ describe("ScreeningQueue idempotency and resilience", () => {
   beforeEach(() => {
     records = [];
     events = new Map();
+    rounds = new Map();
     findByIdCalls = 0;
     lastUpdateManyOptions = null;
 
@@ -293,9 +301,33 @@ describe("ScreeningQueue idempotency and resilience", () => {
       };
     };
 
-    Event.findById = (id) => ({
-      select: async () => events.get(String(id)) || null,
-    });
+    Event.findById = (id) => {
+      const doc = events.get(String(id)) || null;
+      return {
+        select: () => ({
+          lean: async () => doc,
+          then: (resolve, reject) => Promise.resolve(doc).then(resolve, reject),
+        }),
+        lean: async () => doc,
+      };
+    };
+
+    Round.findOne = (filter) => {
+      const roundId = filter?._id?.$eq ?? filter?._id;
+      const eventId = filter?.event?.$eq ?? filter?.event;
+      const candidate = rounds.get(String(roundId)) || null;
+      const doc =
+        candidate && (!eventId || String(candidate.event) === String(eventId))
+          ? candidate
+          : null;
+      return {
+        select: () => ({
+          lean: async () => doc,
+          then: (resolve, reject) => Promise.resolve(doc).then(resolve, reject),
+        }),
+        lean: async () => doc,
+      };
+    };
 
     Track.findById = async () => null;
     axios.get = async () => ({ data: Buffer.from("sample deliverable text") });
@@ -309,6 +341,7 @@ describe("ScreeningQueue idempotency and resilience", () => {
     Submission.updateOne = originals.updateOne;
     Submission.findById = originals.findById;
     Event.findById = originals.eventFindById;
+    Round.findOne = originals.roundFindOne;
     Track.findById = originals.trackFindById;
     axios.get = originals.axiosGet;
     aiService.evaluateSubmission = originals.evaluateSubmission;
@@ -332,6 +365,17 @@ describe("ScreeningQueue idempotency and resilience", () => {
       "sub-1:event:v1"
     );
 
+    const effectiveVersionA = computeEffectiveRubricVersion({
+      source: RUBRIC_SOURCES.EVENT,
+      roundId: null,
+      criteria: rubricA,
+    });
+    const effectiveDefaultVersion = computeEffectiveRubricVersion({
+      source: RUBRIC_SOURCES.DEFAULT,
+      roundId: null,
+      criteria: [],
+    });
+
     events.set("event-1", { _id: "event-1", evaluationCriteria: rubricA });
     records = [
       createSubmission({
@@ -349,11 +393,14 @@ describe("ScreeningQueue idempotency and resilience", () => {
     findByIdCalls = 0;
     const resolved = await queue.enqueue("sub-resolve");
     assert.equal(resolved.enqueued, true);
-    assert.equal(resolved.idempotencyKey, `sub-resolve:round-7:${versionA}`);
-    assert.equal(resolved.rubricVersion, versionA);
+    assert.equal(
+      resolved.idempotencyKey,
+      `sub-resolve:round-7:${effectiveVersionA}`
+    );
+    assert.equal(resolved.rubricVersion, effectiveVersionA);
     assert.equal(findByIdCalls, 1);
     assert.equal(records[0].screeningIdempotencyKey, resolved.idempotencyKey);
-    assert.equal(records[0].screeningRubricVersion, versionA);
+    assert.equal(records[0].screeningRubricVersion, effectiveVersionA);
     assert.equal(processNextCalls, 1);
 
     records = [
@@ -371,8 +418,11 @@ describe("ScreeningQueue idempotency and resilience", () => {
       evaluationCriteria: rubricA,
     });
     assert.equal(explicit.enqueued, true);
-    assert.equal(explicit.idempotencyKey, `sub-explicit:round-7:${versionA}`);
-    assert.equal(findByIdCalls, 0);
+    assert.equal(
+      explicit.idempotencyKey,
+      `sub-explicit:round-7:${effectiveVersionA}`
+    );
+    assert.equal(findByIdCalls, 1);
 
     records = [
       createSubmission({
@@ -406,12 +456,165 @@ describe("ScreeningQueue idempotency and resilience", () => {
     legacyQueue.processNext = async () => {};
     const legacy = await legacyQueue.enqueue("sub-legacy");
     assert.equal(legacy.enqueued, true);
-    assert.equal(legacy.idempotencyKey, "sub-legacy:event:v1");
-    assert.equal(legacy.rubricVersion, "v1");
+    assert.equal(
+      legacy.idempotencyKey,
+      `sub-legacy:event:${effectiveDefaultVersion}`
+    );
+    assert.equal(legacy.rubricVersion, effectiveDefaultVersion);
+  });
+
+  test("fails enqueue when submission, event, or round lookup errors instead of falling back", async () => {
+    events.set("event-1", { _id: "event-1", evaluationCriteria: rubricA });
+    records = [
+      createSubmission({
+        _id: "sub-db-err",
+        round: "round-1",
+        event: "event-1",
+      }),
+    ];
+    const queue = createQueue();
+    let processNextCalls = 0;
+    queue.processNext = async () => {
+      processNextCalls += 1;
+    };
+
+    // 1. Missing submission returns not_found without persisting a fallback key
+    const missing = await queue.enqueue("does-not-exist");
+    assert.equal(missing.enqueued, false);
+    assert.equal(missing.deduplicated, false);
+    assert.equal(missing.reason, "not_found");
+    assert.equal(missing.idempotencyKey, undefined);
+    assert.equal(processNextCalls, 0);
+
+    // 2. Submission.findById DB error fails enqueue
+    const savedFindById = Submission.findById;
+    Submission.findById = () => ({
+      select: async () => {
+        throw new Error("submission lookup failed");
+      },
+    });
+    try {
+      const subErr = await queue.enqueue("sub-db-err");
+      assert.equal(subErr.enqueued, false);
+      assert.equal(subErr.deduplicated, false);
+      assert.match(subErr.error, /submission lookup failed/);
+      assert.equal(subErr.idempotencyKey, undefined);
+      assert.equal(records[0].screeningIdempotencyKey, null);
+      assert.equal(processNextCalls, 0);
+    } finally {
+      Submission.findById = savedFindById;
+    }
+
+    // 3. Round.findOne DB error fails enqueue instead of falling back to event rubric
+    const savedRoundFindOne = Round.findOne;
+    Round.findOne = () => ({
+      select: () => ({
+        lean: async () => {
+          throw new Error("round lookup failed");
+        },
+      }),
+    });
+    try {
+      const roundErr = await queue.enqueue("sub-db-err");
+      assert.equal(roundErr.enqueued, false);
+      assert.equal(roundErr.deduplicated, false);
+      assert.match(roundErr.error, /round lookup failed/);
+      assert.equal(roundErr.idempotencyKey, undefined);
+      assert.equal(records[0].screeningIdempotencyKey, null);
+      assert.equal(processNextCalls, 0);
+    } finally {
+      Round.findOne = savedRoundFindOne;
+    }
+
+    // 4. Event.findById DB error fails enqueue instead of falling back to default rubric
+    const savedEventFindById = Event.findById;
+    Event.findById = () => ({
+      select: () => ({
+        lean: async () => {
+          throw new Error("event lookup failed");
+        },
+      }),
+    });
+    try {
+      const eventErr = await queue.enqueue("sub-db-err");
+      assert.equal(eventErr.enqueued, false);
+      assert.equal(eventErr.deduplicated, false);
+      assert.match(eventErr.error, /event lookup failed/);
+      assert.equal(eventErr.idempotencyKey, undefined);
+      assert.equal(records[0].screeningIdempotencyKey, null);
+      assert.equal(processNextCalls, 0);
+    } finally {
+      Event.findById = savedEventFindById;
+    }
+  });
+
+  test("uses effective round-specific rubric and allows re-screen when round rubric changes", async () => {
+    events.set("event-1", { _id: "event-1", evaluationCriteria: rubricA });
+    rounds.set("round-1", { _id: "round-1", event: "event-1", rubrics: rubricA });
+    const roundVersionA = computeEffectiveRubricVersion({
+      source: RUBRIC_SOURCES.ROUND,
+      roundId: "round-1",
+      criteria: rubricA,
+    });
+    const roundVersionB = computeEffectiveRubricVersion({
+      source: RUBRIC_SOURCES.ROUND,
+      roundId: "round-1",
+      criteria: rubricB,
+    });
+
+    records = [
+      createSubmission({
+        _id: "sub-round-rubric",
+        round: "round-1",
+        event: "event-1",
+      }),
+    ];
+
+    const queue = createQueue();
+    let processNextCalls = 0;
+    queue.processNext = async () => {
+      processNextCalls += 1;
+    };
+
+    const first = await queue.enqueue("sub-round-rubric");
+    assert.equal(first.enqueued, true);
+    assert.equal(first.rubricVersion, roundVersionA);
+    assert.equal(
+      first.idempotencyKey,
+      `sub-round-rubric:round-1:${roundVersionA}`
+    );
+    assert.equal(processNextCalls, 1);
+
+    // Same round rubric while completed deduplicates
+    records[0].status = "screened";
+    records[0].screeningStatus = "completed";
+    const dup = await queue.enqueue("sub-round-rubric");
+    assert.equal(dup.enqueued, false);
+    assert.equal(dup.deduplicated, true);
+    assert.equal(dup.rubricVersion, roundVersionA);
+    assert.equal(processNextCalls, 1);
+
+    // Changing only the round's rubric (event criteria unchanged) produces a
+    // new idempotency key and allows a legitimate re-screen without force.
+    rounds.set("round-1", { _id: "round-1", event: "event-1", rubrics: rubricB });
+    const afterChange = await queue.enqueue("sub-round-rubric");
+    assert.equal(afterChange.enqueued, true);
+    assert.equal(afterChange.deduplicated, false);
+    assert.equal(afterChange.rubricVersion, roundVersionB);
+    assert.equal(
+      afterChange.idempotencyKey,
+      `sub-round-rubric:round-1:${roundVersionB}`
+    );
+    assert.equal(processNextCalls, 2);
   });
 
   test("deduplicates duplicate enqueues while queued, processing, or completed", async () => {
     events.set("event-1", { _id: "event-1", evaluationCriteria: rubricA });
+    const effectiveVersionA = computeEffectiveRubricVersion({
+      source: RUBRIC_SOURCES.EVENT,
+      roundId: null,
+      criteria: rubricA,
+    });
     records = [
       createSubmission({
         _id: "sub-dup",
@@ -432,7 +635,7 @@ describe("ScreeningQueue idempotency and resilience", () => {
     assert.equal(first.deduplicated, false);
     assert.equal(processNextCalls, 1);
     const key = first.idempotencyKey;
-    assert.equal(key, `sub-dup:round-1:${computeRubricVersion(rubricA)}`);
+    assert.equal(key, `sub-dup:round-1:${effectiveVersionA}`);
 
     const record = records[0];
     record.screeningAttempts = 1;
@@ -483,8 +686,16 @@ describe("ScreeningQueue idempotency and resilience", () => {
   });
 
   test("re-enqueues when round or rubric changes or force is requested, but never resets active screening", async () => {
-    const oldVersion = computeRubricVersion(rubricA);
-    const newVersion = computeRubricVersion(rubricB);
+    const oldVersion = computeEffectiveRubricVersion({
+      source: RUBRIC_SOURCES.EVENT,
+      roundId: null,
+      criteria: rubricA,
+    });
+    const newVersion = computeEffectiveRubricVersion({
+      source: RUBRIC_SOURCES.EVENT,
+      roundId: null,
+      criteria: rubricB,
+    });
     records = [
       createSubmission({
         _id: "sub-change",
@@ -578,7 +789,11 @@ describe("ScreeningQueue idempotency and resilience", () => {
   });
 
   test("re-enqueues a failed dead-lettered job and clears its DLQ metadata", async () => {
-    const version = computeRubricVersion(rubricA);
+    const version = computeEffectiveRubricVersion({
+      source: RUBRIC_SOURCES.EVENT,
+      roundId: null,
+      criteria: rubricA,
+    });
     const key = buildScreeningIdempotencyKey("sub-failed", "round-1", version);
     records = [
       createSubmission({
