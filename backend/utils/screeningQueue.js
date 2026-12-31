@@ -1,7 +1,6 @@
 const crypto = require("crypto");
 const axios = require("axios");
 const Submission = require("../models/Submission");
-const Event = require("../models/Event");
 const Track = require("../models/Track");
 const { extractText } = require("./textExtractor");
 const aiService = require("./aiService");

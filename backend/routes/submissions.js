@@ -246,10 +246,18 @@ router.post(
       }
 
       // Trigger background screening process
-      screeningQueue.enqueue(submission._id, {
+      const enqueueResult = await screeningQueue.enqueue(submission._id, {
         roundId: submission.round ? submission.round.toString() : undefined,
         evaluationCriteria: event.evaluationCriteria,
       });
+      const screeningEnqueued = !isEnqueueFailure(enqueueResult);
+      if (!screeningEnqueued) {
+        console.error(
+          "[Submissions] Failed to enqueue screening for submission:",
+          submission._id,
+          enqueueResult.error || enqueueResult.reason || enqueueResult
+        );
+      }
 
       // Send confirmation email
       try {
@@ -274,8 +282,11 @@ router.post(
 
       res.status(201).json({
         success: true,
-        message: "Submission uploaded successfully! AI screening is now running in the background.",
+        message: screeningEnqueued
+          ? "Submission uploaded successfully! AI screening is now running in the background."
+          : "Submission uploaded successfully, but AI screening could not be queued right now.",
         submission,
+        screeningEnqueued,
       });
     } catch (err) {
       if (err.code === 11000) {
@@ -463,6 +474,25 @@ router.post(
   }
 );
 
+function isEnqueueFailure(result) {
+  return (
+    Boolean(result) &&
+    typeof result === "object" &&
+    result.enqueued === false &&
+    !result.deduplicated
+  );
+}
+
+function enqueueFailureToAppError(result) {
+  if (result?.reason === "active_screening") {
+    return new AppError("AI screening is already in progress for this submission.", 409);
+  }
+  if (result?.reason === "not_found") {
+    return new AppError("Submission not found.", 404);
+  }
+  return new AppError("Failed to queue AI screening for this submission.", 500);
+}
+
 async function queueSingleSubmissionScreening(req, res, next, successMessage) {
   try {
     const submission = await Submission.findById(req.params.id).populate("event");
@@ -537,13 +567,16 @@ async function queueSingleSubmissionScreening(req, res, next, successMessage) {
       }
     }
 
-    await screeningQueue.enqueue(updatedSubmission._id, {
+    const enqueueResult = await screeningQueue.enqueue(updatedSubmission._id, {
       force: true,
       roundId: updatedSubmission.round
         ? updatedSubmission.round.toString()
         : undefined,
       event: submission.event,
     });
+    if (isEnqueueFailure(enqueueResult)) {
+      return next(enqueueFailureToAppError(enqueueResult));
+    }
 
     res.status(200).json({
       success: true,
@@ -723,6 +756,8 @@ router.post(
       // duplicate worker claim.
       let enqueuedCount = 0;
       let skippedClaimedCount = 0;
+      let failedCount = 0;
+      const failed = [];
 
       for (const sub of submissions) {
         const transition = applySubmissionStatusTransition(sub, "screening_pending");
@@ -779,20 +814,49 @@ router.post(
             console.error("Socket revocation error on batch-screen reset:", revErr);
           }
         }
-        await screeningQueue.enqueue(sub._id, {
+        const enqueueResult = await screeningQueue.enqueue(sub._id, {
           force: true,
           roundId: sub.round ? sub.round.toString() : undefined,
           evaluationCriteria: event.evaluationCriteria,
         });
+        if (isEnqueueFailure(enqueueResult)) {
+          if (enqueueResult.reason === "active_screening") {
+            skippedClaimedCount += 1;
+          } else {
+            failedCount += 1;
+            failed.push({
+              submissionId: sub._id,
+              reason: enqueueResult.reason || "enqueue_failed",
+              error: enqueueResult.error || "Failed to enqueue submission.",
+            });
+          }
+          continue;
+        }
         enqueuedCount += 1;
       }
 
-      res.status(200).json({
-        success: true,
-        message: `Successfully enqueued ${enqueuedCount} submissions for AI screening.`,
+      const statusCode =
+        enqueuedCount === 0 && failedCount > 0
+          ? 500
+          : enqueuedCount > 0 && failedCount > 0
+            ? 207
+            : 200;
+      const responseBody = {
+        success: failedCount === 0,
+        message:
+          statusCode === 500
+            ? `Failed to enqueue ${failedCount} submission${failedCount === 1 ? "" : "s"} for AI screening.`
+            : statusCode === 207
+              ? `Enqueued ${enqueuedCount} submissions for AI screening, but failed to enqueue ${failedCount}.`
+              : `Successfully enqueued ${enqueuedCount} submissions for AI screening.`,
         count: enqueuedCount,
         skippedClaimedCount,
-      });
+        failedCount,
+      };
+      if (failedCount > 0) {
+        responseBody.failed = failed;
+      }
+      res.status(statusCode).json(responseBody);
     } catch (err) {
       next(err);
     }
@@ -993,13 +1057,16 @@ router.put(
       }
 
       if (status === "screening_pending") {
-        await screeningQueue.enqueue(updatedSubmission._id, {
+        const enqueueResult = await screeningQueue.enqueue(updatedSubmission._id, {
           force: true,
           roundId: updatedSubmission.round
             ? updatedSubmission.round.toString()
             : undefined,
           evaluationCriteria: updatedSubmission.event?.evaluationCriteria,
         });
+        if (isEnqueueFailure(enqueueResult)) {
+          return next(enqueueFailureToAppError(enqueueResult));
+        }
       }
 
       // Revoke shortlist socket access if participant/team lost shortlisted eligibility
@@ -1444,7 +1511,7 @@ router.post(
         );
       }
 
-      await screeningQueue.enqueue(replayed._id, {
+      const enqueueResult = await screeningQueue.enqueue(replayed._id, {
         force: true,
         roundId: replayed.round
           ? replayed.round.toString()
@@ -1453,6 +1520,9 @@ router.post(
             : undefined,
         evaluationCriteria: submission.event?.evaluationCriteria,
       });
+      if (isEnqueueFailure(enqueueResult)) {
+        return next(enqueueFailureToAppError(enqueueResult));
+      }
 
       res.status(200).json({
         success: true,

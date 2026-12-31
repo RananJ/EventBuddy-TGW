@@ -5,7 +5,23 @@ const assert = require("node:assert/strict");
 const mongoose = require("mongoose");
 const Submission = require("../models/Submission");
 const Event = require("../models/Event");
+const Registration = require("../models/Registration");
 const screeningQueue = require("../utils/screeningQueue");
+const storageService = require("../utils/storageService");
+const emailService = require("../utils/emailService");
+const emailTemplates = require("../templates/emails/emailTemplates");
+
+const originalSendMailHelper = emailService.sendMailHelper;
+const originalConfirmationTemplate = Object.getOwnPropertyDescriptor(
+  emailTemplates,
+  "submissionConfirmationTemplate"
+);
+emailService.sendMailHelper = async () => {};
+Object.defineProperty(emailTemplates, "submissionConfirmationTemplate", {
+  value: () => "<p>Submission received</p>",
+  configurable: true,
+});
+
 const submissionsRouter = require("../routes/submissions");
 
 function getRouteHandler(method, path) {
@@ -25,11 +41,19 @@ const replayDlqHandler = getRouteHandler(
   "post",
   "/:id/screening-dlq/replay"
 );
+const createSubmissionHandler = getRouteHandler("post", "/event/:eventId");
+const screenSubmissionHandler = getRouteHandler("post", "/:id/screen");
+const reScreenSubmissionHandler = getRouteHandler("post", "/:id/re-screen");
+const batchScreenHandler = getRouteHandler(
+  "post",
+  "/event/:eventId/batch-screen"
+);
+const updateStatusHandler = getRouteHandler("put", "/:id/status");
 
-function invoke(handler, { params = {}, body = {}, user } = {}) {
+function invoke(handler, { params = {}, body = {}, user, file } = {}) {
   const result = {};
   return new Promise((resolve) => {
-    const req = { params, body, user };
+    const req = { params, body, user, file };
     const res = {
       status(code) {
         result.status = code;
@@ -56,8 +80,13 @@ function invoke(handler, { params = {}, body = {}, user } = {}) {
 const originals = {
   submissionFind: Submission.find,
   submissionFindById: Submission.findById,
+  submissionFindOne: Submission.findOne,
+  submissionCreate: Submission.create,
   submissionFindOneAndUpdate: Submission.findOneAndUpdate,
   eventFindById: Event.findById,
+  registrationFindOne: Registration.findOne,
+  storageUpload: storageService.upload,
+  storageDelete: storageService.delete,
   enqueue: screeningQueue.enqueue,
 };
 
@@ -78,6 +107,55 @@ function organizerUser(id = organizerId) {
 
 function adminUser() {
   return { _id: otherUserId, role: "admin" };
+}
+
+const lookupFailure = {
+  enqueued: false,
+  deduplicated: false,
+  error: "submission lookup failed",
+};
+
+const activeScreeningRace = {
+  enqueued: false,
+  deduplicated: false,
+  reason: "active_screening",
+};
+
+function submissionForScreening(overrides = {}) {
+  return {
+    _id: submissionId,
+    projectTitle: "Screening project",
+    status: "submitted",
+    shortlistStatus: "pending",
+    round: null,
+    event: {
+      _id: eventId,
+      organizer: organizerId,
+      evaluationCriteria: criteria,
+    },
+    participant: {
+      _id: otherUserId,
+      name: "Participant",
+      email: "participant@example.test",
+    },
+    ...overrides,
+  };
+}
+
+function useBatchScreenMocks(submissions, enqueueImpl) {
+  Event.findById = async () => ({
+    _id: eventId,
+    organizer: organizerId,
+    evaluationCriteria: criteria,
+  });
+  Submission.find = async () => submissions;
+  Submission.findOneAndUpdate = async (filter, update) => {
+    const source = submissions.find(
+      (sub) => String(sub._id) === String(filter._id)
+    );
+    return source ? { ...source, ...update.$set } : null;
+  };
+  screeningQueue.enqueue = enqueueImpl;
 }
 
 function deadLetteredSubmission(overrides = {}) {
@@ -114,6 +192,11 @@ describe("Screening DLQ routes", () => {
   before(() => {
     assert.ok(listDlqHandler);
     assert.ok(replayDlqHandler);
+    assert.ok(createSubmissionHandler);
+    assert.ok(screenSubmissionHandler);
+    assert.ok(reScreenSubmissionHandler);
+    assert.ok(batchScreenHandler);
+    assert.ok(updateStatusHandler);
   });
 
   beforeEach(() => {
@@ -127,8 +210,13 @@ describe("Screening DLQ routes", () => {
   after(() => {
     Submission.find = originals.submissionFind;
     Submission.findById = originals.submissionFindById;
+    Submission.findOne = originals.submissionFindOne;
+    Submission.create = originals.submissionCreate;
     Submission.findOneAndUpdate = originals.submissionFindOneAndUpdate;
     Event.findById = originals.eventFindById;
+    Registration.findOne = originals.registrationFindOne;
+    storageService.upload = originals.storageUpload;
+    storageService.delete = originals.storageDelete;
     screeningQueue.enqueue = originals.enqueue;
   });
 
@@ -356,4 +444,261 @@ describe("Screening DLQ routes", () => {
     assert.match(raced.error.message, /can no longer be replayed/i);
     assert.equal(enqueueCalls, 1);
   });
+
+  test("POST / preserves a saved submission and reports screeningEnqueued=false when enqueue lookup fails", async () => {
+    let createdPayload = null;
+    const participantId = new mongoose.Types.ObjectId();
+
+    Event.findById = async () => ({
+      _id: eventId,
+      title: "Test Event",
+      status: "published",
+      organizer: organizerId,
+      evaluationCriteria: criteria,
+    });
+    Registration.findOne = async () => ({
+      _id: new mongoose.Types.ObjectId(),
+      participant: participantId,
+      registrationType: "individual",
+      status: "registered",
+    });
+    Submission.findOne = async () => null;
+    storageService.upload = async () => "https://example.test/submission.pdf";
+    storageService.delete = async () => {};
+    Submission.create = async (payload) => {
+      createdPayload = payload;
+      return { _id: submissionId, ...payload };
+    };
+    screeningQueue.enqueue = async () => lookupFailure;
+
+    const result = await invoke(createSubmissionHandler, {
+      params: { eventId: eventId.toString() },
+      user: {
+        _id: participantId,
+        role: "participant",
+        name: "Participant",
+        email: "participant@example.test",
+      },
+      body: {
+        projectTitle: "Uploaded project",
+        projectDescription: "Project description",
+      },
+      file: { originalname: "submission.pdf", size: 10 },
+    });
+
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 201);
+    assert.ok(createdPayload);
+    assert.equal(createdPayload.projectTitle, "Uploaded project");
+    assert.equal(result.data.success, true);
+    assert.equal(
+      result.data.message,
+      "Submission uploaded successfully, but AI screening could not be queued right now."
+    );
+    assert.equal(result.data.screeningEnqueued, false);
+    assert.equal(String(result.data.submission._id), String(submissionId));
+  });
+
+  test("POST /:id/screen propagates enqueue context lookup failures as 500 and not_found as 404", async () => {
+    const submission = submissionForScreening();
+    Submission.findById = () => ({ populate: async () => submission });
+    Submission.findOneAndUpdate = async (filter, update) => ({
+      ...submission,
+      ...update.$set,
+    });
+    screeningQueue.enqueue = async () => lookupFailure;
+
+    const failed = await invoke(screenSubmissionHandler, {
+      params: { id: submissionId.toString() },
+      user: organizerUser(),
+    });
+    assert.equal(failed.error?.statusCode, 500);
+    assert.match(failed.error.message, /queue AI screening/i);
+
+    screeningQueue.enqueue = async () => ({
+      enqueued: false,
+      deduplicated: false,
+      reason: "not_found",
+    });
+    const missing = await invoke(screenSubmissionHandler, {
+      params: { id: submissionId.toString() },
+      user: organizerUser(),
+    });
+    assert.equal(missing.error?.statusCode, 404);
+    assert.match(missing.error.message, /Submission not found/);
+  });
+
+  test("POST /:id/re-screen returns 409 when enqueue hits an active screening race", async () => {
+    const submission = submissionForScreening();
+    Submission.findById = () => ({ populate: async () => submission });
+    Submission.findOneAndUpdate = async (filter, update) => ({
+      ...submission,
+      ...update.$set,
+    });
+    screeningQueue.enqueue = async () => activeScreeningRace;
+
+    const result = await invoke(reScreenSubmissionHandler, {
+      params: { id: submissionId.toString() },
+      user: organizerUser(),
+    });
+
+    assert.equal(result.error?.statusCode, 409);
+    assert.match(result.error.message, /already in progress/i);
+  });
+
+  test("POST /:id/screening-dlq/replay propagates enqueue failures with reason-aware status codes", async () => {
+    const submission = deadLetteredSubmission();
+    Submission.findById = () => ({ populate: async () => submission });
+    Submission.findOneAndUpdate = async (filter, update) => ({
+      ...submission,
+      ...update.$set,
+    });
+
+    screeningQueue.enqueue = async () => lookupFailure;
+    const lookupFailed = await invoke(replayDlqHandler, {
+      params: { id: submissionId.toString() },
+      user: organizerUser(),
+    });
+    assert.equal(lookupFailed.error?.statusCode, 500);
+
+    screeningQueue.enqueue = async () => activeScreeningRace;
+    const raced = await invoke(replayDlqHandler, {
+      params: { id: submissionId.toString() },
+      user: organizerUser(),
+    });
+    assert.equal(raced.error?.statusCode, 409);
+    assert.match(raced.error.message, /already in progress/i);
+
+    screeningQueue.enqueue = async () => ({
+      enqueued: false,
+      deduplicated: false,
+      reason: "not_found",
+    });
+    const missing = await invoke(replayDlqHandler, {
+      params: { id: submissionId.toString() },
+      user: organizerUser(),
+    });
+    assert.equal(missing.error?.statusCode, 404);
+  });
+
+  test("POST /event/:eventId/batch-screen returns 500 with failed details when all enqueues fail", async () => {
+    const sub = submissionForScreening();
+    useBatchScreenMocks([sub], async () => lookupFailure);
+
+    const result = await invoke(batchScreenHandler, {
+      params: { eventId: eventId.toString() },
+      user: organizerUser(),
+    });
+
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 500);
+    assert.equal(result.data.success, false);
+    assert.equal(result.data.count, 0);
+    assert.equal(result.data.skippedClaimedCount, 0);
+    assert.equal(result.data.failedCount, 1);
+    assert.equal(result.data.failed.length, 1);
+    assert.equal(String(result.data.failed[0].submissionId), String(submissionId));
+    assert.equal(result.data.failed[0].reason, "enqueue_failed");
+    assert.equal(result.data.failed[0].error, "submission lookup failed");
+  });
+
+  test("POST /event/:eventId/batch-screen returns 207 for partial failures and counts active screening races as skipped", async () => {
+    const enqueuedSub = submissionForScreening();
+    const racedSub = submissionForScreening({
+      _id: new mongoose.Types.ObjectId(),
+    });
+    const failedSub = submissionForScreening({
+      _id: new mongoose.Types.ObjectId(),
+    });
+    const enqueueResults = [
+      { enqueued: true, deduplicated: false },
+      activeScreeningRace,
+      lookupFailure,
+    ];
+    useBatchScreenMocks(
+      [enqueuedSub, racedSub, failedSub],
+      async () => enqueueResults.shift()
+    );
+
+    const result = await invoke(batchScreenHandler, {
+      params: { eventId: eventId.toString() },
+      user: organizerUser(),
+    });
+
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 207);
+    assert.equal(result.data.success, false);
+    assert.equal(result.data.count, 1);
+    assert.equal(result.data.skippedClaimedCount, 1);
+    assert.equal(result.data.failedCount, 1);
+    assert.equal(result.data.failed.length, 1);
+    assert.equal(
+      String(result.data.failed[0].submissionId),
+      String(failedSub._id)
+    );
+    assert.equal(result.data.failed[0].reason, "enqueue_failed");
+    assert.equal(result.data.failed[0].error, "submission lookup failed");
+  });
+
+  test("POST /event/:eventId/batch-screen succeeds with skippedClaimedCount when every enqueue loses an active screening race", async () => {
+    const subA = submissionForScreening();
+    const subB = submissionForScreening({
+      _id: new mongoose.Types.ObjectId(),
+    });
+    useBatchScreenMocks([subA, subB], async () => activeScreeningRace);
+
+    const result = await invoke(batchScreenHandler, {
+      params: { eventId: eventId.toString() },
+      user: organizerUser(),
+    });
+
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 200);
+    assert.equal(result.data.success, true);
+    assert.equal(result.data.count, 0);
+    assert.equal(result.data.skippedClaimedCount, 2);
+    assert.equal(result.data.failedCount, 0);
+    assert.equal(result.data.failed, undefined);
+  });
+
+  test("PUT /:id/status returns 500 when enqueue context lookup fails for screening_pending", async () => {
+    const existing = submissionForScreening();
+    Submission.findById = () => ({
+      populate: () => ({
+        populate: async () => existing,
+      }),
+    });
+    Submission.findOneAndUpdate = () => ({
+      populate: () => ({
+        populate: async () => ({
+          ...existing,
+          status: "screening_pending",
+          screeningStatus: "queued",
+        }),
+      }),
+    });
+    screeningQueue.enqueue = async () => lookupFailure;
+
+    const result = await invoke(updateStatusHandler, {
+      params: { id: submissionId.toString() },
+      body: { status: "screening_pending" },
+      user: adminUser(),
+    });
+
+    assert.equal(result.error?.statusCode, 500);
+    assert.match(result.error.message, /queue AI screening/i);
+  });
+});
+
+after(() => {
+  emailService.sendMailHelper = originalSendMailHelper;
+  if (originalConfirmationTemplate) {
+    Object.defineProperty(
+      emailTemplates,
+      "submissionConfirmationTemplate",
+      originalConfirmationTemplate
+    );
+  } else {
+    delete emailTemplates.submissionConfirmationTemplate;
+  }
 });
